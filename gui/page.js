@@ -401,11 +401,11 @@ function createPage(app) {
 
     const header = ui.row({ w: "full", gap: 8, align: "center", wrap: true }, [
       ui.text("Manutenção de projetos", { size: 16, weight: "semibold", grow: 1 }),
-      ui.switch({ checked: prefs.showArchived, onChange: view.Handler(function (ev) {
+      ui.switch({ key: "switch-archived", checked: prefs.showArchived, onChange: view.Handler(function (ev) {
         app.mutatePrefs(function (draft) { draft.showArchived = !!ev.checked; });
       }) }),
       ui.text("Mostrar arquivados", { size: 11, color: "text-weak" }),
-      ui.switch({ checked: prefs.grouped, onChange: view.Handler(function (ev) { app.setGrouped(ev.checked); }) }),
+      ui.switch({ key: "switch-grouped", checked: prefs.grouped, onChange: view.Handler(function (ev) { app.setGrouped(ev.checked); }) }),
       ui.text("Agrupar", { size: 11, color: "text-weak" }),
       ui.button({ text: "Atualizar", size: "small", variant: "ghost-muted", icon: "refresh", loading: app.state.loading, onPress: view.Handler(function () { app.refresh(); }) }),
     ]);
