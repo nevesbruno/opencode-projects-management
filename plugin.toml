@@ -1,0 +1,10 @@
+id = "projects-panel"
+name = "Projects panel"
+version = "0.2.0"
+contract = "1.22"
+description = "Manutenção da base de projetos: grupos, duplicados, arquivamento e fusões."
+entry = "gui/init.js"
+capabilities = ["server-write", "server-rpc", "process"]
+
+[[stores]]
+name = "prefs"
