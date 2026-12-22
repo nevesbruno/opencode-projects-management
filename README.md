@@ -26,6 +26,12 @@ plain CommonJS in `gui/`, no build step). The server half is `index.ts` at the r
 It only writes to the database for the archiving and merging described above, always from an explicit user action, and
 a merge always writes a backup first.
 
+## Screenshots
+
+| Project list | Session expansion |
+| --- | --- |
+| ![Project list](docs/shots/project-list.png) | ![Session expansion](docs/shots/session-expansion.png) |
+
 ## Requirements
 
 OpenCode Desktop 2.6 or newer (Psychoscript GUI contract 1.22). Bun for the server-side typecheck.
