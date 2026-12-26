@@ -118,6 +118,7 @@ function createDialogs(app) {
         preview && preview.targetArchived && !preview.sourceArchived
           ? ui.text("O destino está arquivado e a origem não.", { size: 11, color: "status-warning" })
           : null,
+        ui.text("A fusão roda em segundo plano. Você pode acompanhar na fila de fusões.", { size: 11, color: "text-faint" }),
         ui.row({ gap: 8 }, [
           ui.button({ text: "Fundir", variant: "danger", size: "small", disabled: !preview || dialog.merging, loading: dialog.merging, onPress: view.Handler(function () { app.runMerge(); }) }),
           ui.button({ text: "Cancelar", variant: "ghost", size: "small", onPress: view.Handler(function () { app.closeDialog(); }) }),

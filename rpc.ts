@@ -88,6 +88,23 @@ const MergeIDs = Schema.Struct({
   targetID: Schema.String,
 })
 
+const MergeJob = Schema.Struct({
+  id: Schema.String,
+  sourceID: Schema.String,
+  targetID: Schema.String,
+  sourceName: Schema.String,
+  targetName: Schema.String,
+  status: Schema.String,
+  createdAt: Schema.Number,
+  startedAt: Schema.optionalKey(Schema.Number),
+  finishedAt: Schema.optionalKey(Schema.Number),
+  moved: Schema.optionalKey(MergeMoved),
+  backupPath: Schema.optionalKey(Schema.String),
+  error: Schema.optionalKey(Schema.String),
+})
+
+export type MergeJob = typeof MergeJob.Type
+
 const MergeErrors = {
   invalid_id: Schema.toStandardSchemaV1(Schema.Struct({ projectID: Schema.String })),
   same_project: Schema.toStandardSchemaV1(
@@ -143,18 +160,27 @@ export const ProjectAdmin = Rpc.define({
       output: Schema.toStandardSchemaV1(MergePreview),
       errors: MergeErrors,
     },
-    merge: {
+    enqueueMerge: {
       input: Schema.toStandardSchemaV1(MergeIDs),
-      output: Schema.toStandardSchemaV1(
-        Schema.Struct({
-          moved: MergeMoved,
-          backupPath: Schema.String,
-        }),
-      ),
+      output: Schema.toStandardSchemaV1(MergeJob),
       errors: {
         ...MergeErrors,
-        backup_failed: Schema.toStandardSchemaV1(Schema.Struct({ message: Schema.String })),
-        journal_failed: Schema.toStandardSchemaV1(Schema.Struct({ message: Schema.String })),
+        queue_full: Schema.toStandardSchemaV1(Schema.Struct({ message: Schema.String })),
+        source_busy: Schema.toStandardSchemaV1(Schema.Struct({ sourceID: Schema.String })),
+      },
+    },
+    listMergeJobs: {
+      input: Schema.toStandardSchemaV1(Schema.Undefined),
+      output: Schema.toStandardSchemaV1(Schema.Array(MergeJob)),
+    },
+    cancelMergeJob: {
+      input: Schema.toStandardSchemaV1(Schema.Struct({ id: Schema.String })),
+      output: Schema.toStandardSchemaV1(Schema.Struct({ cancelled: Schema.Boolean })),
+      errors: {
+        invalid_id: Schema.toStandardSchemaV1(Schema.Struct({ id: Schema.String })),
+        not_found: Schema.toStandardSchemaV1(Schema.Struct({ id: Schema.String })),
+        not_cancellable: Schema.toStandardSchemaV1(Schema.Struct({ message: Schema.String })),
+        write_failed: Schema.toStandardSchemaV1(Schema.Struct({ message: Schema.String })),
       },
     },
     listMerges: {

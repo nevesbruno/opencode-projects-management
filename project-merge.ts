@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite"
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { databasePath, mapProject, type ProjectRecord } from "./project-archive"
@@ -8,10 +9,17 @@ import type { ProjectInfo } from "./rpc"
 const VALID_ID = /^(global|[0-9a-f]{40})$/
 const JOURNAL_ID = /^merge-[0-9a-f]{8}-[0-9]+$/
 const JOURNAL_FILE = /^merge-[0-9a-f]{8}-[0-9]+\.json$/
+const BACKUP_FILE = /^merge-[0-9a-f]{8}-[0-9]+\.backup\.json$/
+const LEGACY_DB_FILE = /^merge-[0-9a-f]{8}-[0-9]+\.db$/
+const TMP_FILE = /^merge-[0-9a-f]{8}-[0-9]+\..*\.tmp$/
 
-const TABLES = ["session", "session_v2", "permission", "project_directory", "worktree", "automation"] as const
-
+const CORE_TABLES = ["session", "session_v2", "permission", "project_directory", "worktree", "automation"] as const
 const UPDATE_TABLES = ["session", "session_v2", "permission", "automation"] as const
+const OPTIONAL_TABLES = ["artifact", "env_secret"] as const
+
+const RETENTION_MAX_ENTRIES = 20
+const RETENTION_MAX_BYTES = 50 * 1024 * 1024
+const TMP_MAX_AGE_MS = 24 * 60 * 60 * 1000
 
 const PROJECT_COLUMNS = [
   "id",
@@ -37,6 +45,8 @@ export interface MergeMoved {
   directories: number
   worktrees: number
   automations: number
+  artifacts: number
+  envSecrets: number
 }
 
 export interface MergePreview extends MergeMoved {
@@ -57,6 +67,8 @@ interface WorktreeRecord {
   time_created: number
 }
 
+type Row = Record<string, unknown>
+
 interface MergeMovedIDs {
   session: string[]
   sessionV2: string[]
@@ -64,20 +76,54 @@ interface MergeMovedIDs {
   automation: string[]
   directories: DirectoryRecord[]
   worktrees: WorktreeRecord[]
+  artifact: string[]
+  envSecret: string[]
+}
+
+export interface MergeBackupMeta {
+  kind: "logical"
+  version: 1
+  file: string
+  bytes: number
+  sha256: string
 }
 
 export interface MergeJournal {
-  version: 1
+  version: 1 | 2
+  status?: "prepared" | "committed" | "failed"
   source: ProjectRecord
   targetID: string
   createdAt: number
   backupPath: string
+  backup?: MergeBackupMeta
   moved: MergeMovedIDs
   addedToTarget: {
     directories: string[]
     worktrees: string[]
   }
   undone?: boolean
+}
+
+interface LogicalBackup {
+  version: 1
+  createdAt: number
+  sourceID: string
+  targetID: string
+  source: ProjectRecord
+  tables: {
+    session: Row[]
+    session_v2: Row[]
+    permission: Row[]
+    automation: Row[]
+    project_directory: Row[]
+    worktree: Row[]
+    artifact?: Row[]
+    env_secret?: Row[]
+  }
+  addedToTarget: {
+    directories: string[]
+    worktrees: string[]
+  }
 }
 
 export interface MergeEntry {
@@ -94,6 +140,7 @@ export interface MergeEntry {
   backupExists: boolean
   undone: boolean
   restorable: boolean
+  status?: "prepared" | "committed" | "failed"
 }
 
 export type MergeFailure =
@@ -131,20 +178,64 @@ export type UndoResult =
   | { ok: true; restored: UndoRestored; backupPath: string }
   | { ok: false; error: UndoFailure }
 
-function count(db: Database, table: (typeof TABLES)[number], projectID: string): number {
-  const row = db.query<{ n: number }>(`SELECT count(*) AS n FROM ${table} WHERE project_id = ?`).get(projectID)
+function emptyMoved(): MergeMoved {
+  return { sessions: 0, sessionsV2: 0, permissions: 0, directories: 0, worktrees: 0, automations: 0, artifacts: 0, envSecrets: 0 }
+}
+
+function ensureDir(dir: string) {
+  mkdirSync(dir, { recursive: true })
+  try { chmodSync(dir, 0o700) } catch {}
+}
+
+function chmod600(path: string) {
+  try { chmodSync(path, 0o600) } catch {}
+}
+
+function atomicWrite(path: string, content: string) {
+  const dir = dirname(path)
+  ensureDir(dir)
+  const temp = path + ".tmp"
+  try {
+    writeFileSync(temp, content)
+    const fd = openSync(temp, "r")
+    try { fsyncSync(fd) } finally { closeSync(fd) }
+    renameSync(temp, path)
+    chmod600(path)
+  } catch (cause) {
+    try { unlinkSync(temp) } catch {}
+    throw cause
+  }
+}
+
+function sha256(text: string) {
+  return createHash("sha256").update(text).digest("hex")
+}
+
+function hasTable(db: Database, name: string) {
+  const row = db.query<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name)
+  return !!row?.name
+}
+
+function tableColumns(db: Database, table: string) {
+  return db.query<{ name: string }>(`PRAGMA table_info(${table})`).all().map((r) => r.name)
+}
+
+function count(db: Database, table: string, projectID: string): number {
+  const row = db.query<{ n: number }>(`SELECT count(*) AS n FROM "${table}" WHERE project_id = ?`).get(projectID)
   return row?.n ?? 0
 }
 
 function counts(db: Database, projectID: string): MergeMoved {
-  return {
-    sessions: count(db, "session", projectID),
-    sessionsV2: count(db, "session_v2", projectID),
-    permissions: count(db, "permission", projectID),
-    directories: count(db, "project_directory", projectID),
-    worktrees: count(db, "worktree", projectID),
-    automations: count(db, "automation", projectID),
-  }
+  const moved = emptyMoved()
+  moved.sessions = count(db, "session", projectID)
+  moved.sessionsV2 = count(db, "session_v2", projectID)
+  moved.permissions = count(db, "permission", projectID)
+  moved.directories = count(db, "project_directory", projectID)
+  moved.worktrees = count(db, "worktree", projectID)
+  moved.automations = count(db, "automation", projectID)
+  if (hasTable(db, "artifact")) moved.artifacts = count(db, "artifact", projectID)
+  if (hasTable(db, "env_secret")) moved.envSecrets = count(db, "env_secret", projectID)
+  return moved
 }
 
 interface ProjectState {
@@ -174,6 +265,8 @@ function manifestCounts(moved: MergeMovedIDs): MergeMoved {
     directories: moved.directories.length,
     worktrees: moved.worktrees.length,
     automations: moved.automation.length,
+    artifacts: (moved.artifact || []).length,
+    envSecrets: (moved.envSecret || []).length,
   }
 }
 
@@ -199,72 +292,33 @@ export function backupDirectory(): string {
   return join(homedir(), ".local", "share", "opencode", "backups", "projects-panel")
 }
 
-function retention(directory: string) {
-  try {
-    const groups = new Map<string, { files: string[]; time: number }>()
-    for (const name of readdirSync(directory)) {
-      if (!/^merge-[0-9a-f]{8}-[0-9]+\.(db|json)$/.test(name)) continue
-      const base = name.replace(/\.(db|json)$/, "")
-      const path = join(directory, name)
-      const time = statSync(path).mtimeMs
-      const group = groups.get(base) ?? { files: [], time: 0 }
-      group.files.push(path)
-      group.time = Math.max(group.time, time)
-      groups.set(base, group)
-    }
-
-    const ordered = [...groups.values()].sort((a, b) => b.time - a.time)
-    for (const group of ordered.slice(5)) {
-      for (const file of group.files) unlinkSync(file)
-    }
-  } catch {
-    // Cleanup is best effort; the files of this merge already exist.
-  }
-}
-
-function createBackup(dbPath: string, backupPath: string) {
-  mkdirSync(dirname(backupPath), { recursive: true })
-  const escaped = backupPath.replace(/'/g, "''")
-  const db = new Database(dbPath, { readonly: true })
-  try {
-    db.exec(`VACUUM INTO '${escaped}'`)
-  } finally {
-    db.close()
-  }
-}
-
 function journalPath(directory: string, id: string) {
   return join(directory, `${id}.json`)
 }
 
-function writeJournal(path: string, journal: MergeJournal) {
-  const temp = `${path}.tmp`
-  try {
-    writeFileSync(temp, JSON.stringify(journal, null, 2))
-    renameSync(temp, path)
-  } catch (cause) {
-    try {
-      unlinkSync(temp)
-    } catch {
-      // The temporary file may not exist.
-    }
-    throw cause
-  }
+function backupPathFor(directory: string, id: string) {
+  return join(directory, `${id}.backup.json`)
 }
 
 function parseJournal(raw: string): MergeJournal | null {
   try {
     const value = JSON.parse(raw) as MergeJournal
-    if (!value || value.version !== 1) return null
+    if (!value || (value.version !== 1 && value.version !== 2)) return null
     if (!value.source || !VALID_ID.test(value.source.id)) return null
     if (!VALID_ID.test(value.targetID)) return null
     if (typeof value.createdAt !== "number" || typeof value.backupPath !== "string") return null
     if (!value.moved || !value.addedToTarget) return null
     for (const key of ["session", "sessionV2", "permission", "automation"] as const) {
-      if (!Array.isArray(value.moved[key])) return null
+      if (!Array.isArray((value.moved as any)[key])) return null
     }
     if (!Array.isArray(value.moved.directories) || !Array.isArray(value.moved.worktrees)) return null
     if (!Array.isArray(value.addedToTarget.directories) || !Array.isArray(value.addedToTarget.worktrees)) return null
+    if (value.version === 2) {
+      if (value.status && !["prepared", "committed", "failed"].includes(value.status)) return null
+    }
+    // normalize optional arrays
+    if (!Array.isArray((value.moved as any).artifact)) (value.moved as any).artifact = []
+    if (!Array.isArray((value.moved as any).envSecret)) (value.moved as any).envSecret = []
     return value
   } catch {
     return null
@@ -279,23 +333,40 @@ function readJournal(directory: string, id: string): { path: string; journal: Me
   return journal ? { path, journal, raw } : null
 }
 
+function writeJournal(path: string, journal: MergeJournal) {
+  atomicWrite(path, JSON.stringify(journal, null, 2))
+}
+
+function readSourceRows(db: Database, table: string, projectID: string): Row[] {
+  if (!hasTable(db, table)) return []
+  const cols = tableColumns(db, table)
+  if (!cols.length) return []
+  const selectCols = cols.filter((c) => !(table === "env_secret" && c === "value"))
+  const sql = `SELECT ${selectCols.map((c) => '"' + c + '"').join(", ")} FROM "${table}" WHERE project_id = ?`
+  return db.query<Row>(sql).all(projectID) as Row[]
+}
+
 function collectMoved(db: Database, sourceID: string): MergeMovedIDs {
-  const ids = (table: (typeof UPDATE_TABLES)[number]) =>
-    db.query<{ id: string }>(`SELECT id FROM ${table} WHERE project_id = ?`).all(sourceID).map((row) => row.id)
+  const ids = (table: string) => {
+    if (!hasTable(db, table)) return [] as string[]
+    return db.query<{ id: string }>(`SELECT id FROM "${table}" WHERE project_id = ?`).all(sourceID).map((row) => row.id)
+  }
 
   return {
     session: ids("session"),
     sessionV2: ids("session_v2"),
     permission: ids("permission"),
     automation: ids("automation"),
-    directories: db
-      .query<DirectoryRecord>(
-        "SELECT directory, type, strategy, time_created FROM project_directory WHERE project_id = ?",
-      )
-      .all(sourceID),
-    worktrees: db
-      .query<WorktreeRecord>("SELECT directory, strategy, time_created FROM worktree WHERE project_id = ?")
-      .all(sourceID),
+    directories: hasTable(db, "project_directory")
+      ? db.query<DirectoryRecord>(
+          "SELECT directory, type, strategy, time_created FROM project_directory WHERE project_id = ?",
+        ).all(sourceID)
+      : [],
+    worktrees: hasTable(db, "worktree")
+      ? db.query<WorktreeRecord>("SELECT directory, strategy, time_created FROM worktree WHERE project_id = ?").all(sourceID)
+      : [],
+    artifact: ids("artifact"),
+    envSecret: ids("env_secret"),
   }
 }
 
@@ -319,6 +390,182 @@ function addedToTarget(db: Database, targetID: string, moved: MergeMovedIDs) {
   }
 }
 
+function buildLogicalBackup(db: Database, source: ProjectRecord, targetID: string, createdAt: number): LogicalBackup {
+  const sourceID = source.id
+  const moved = collectMoved(db, sourceID)
+  const backup: LogicalBackup = {
+    version: 1,
+    createdAt,
+    sourceID,
+    targetID,
+    source,
+    tables: {
+      session: readSourceRows(db, "session", sourceID),
+      session_v2: readSourceRows(db, "session_v2", sourceID),
+      permission: readSourceRows(db, "permission", sourceID),
+      automation: readSourceRows(db, "automation", sourceID),
+      project_directory: readSourceRows(db, "project_directory", sourceID),
+      worktree: readSourceRows(db, "worktree", sourceID),
+    },
+    addedToTarget: addedToTarget(db, targetID, moved),
+  }
+  if (hasTable(db, "artifact")) backup.tables.artifact = readSourceRows(db, "artifact", sourceID)
+  if (hasTable(db, "env_secret")) backup.tables.env_secret = readSourceRows(db, "env_secret", sourceID)
+  return backup
+}
+
+function writeBackup(directory: string, id: string, backup: LogicalBackup): MergeBackupMeta {
+  const file = backupPathFor(directory, id)
+  const content = JSON.stringify(backup)
+  atomicWrite(file, content)
+  const bytes = Buffer.byteLength(content)
+  return { kind: "logical", version: 1, file, bytes, sha256: sha256(content) }
+}
+
+function removeFile(path: string) {
+  try { unlinkSync(path) } catch {}
+}
+
+function isPrepared(j: MergeJournal) {
+  return j.version === 2 && j.status === "prepared"
+}
+function isCommitted(j: MergeJournal) {
+  return j.version === 1 || (j.version === 2 && j.status === "committed")
+}
+
+function reconcilePrepared(directory: string, db: Database | undefined) {
+  if (!existsSync(directory)) return
+  let names: string[] = []
+  try { names = readdirSync(directory) } catch { return }
+  for (const name of names) {
+    if (!JOURNAL_FILE.test(name)) continue
+    const id = name.replace(/\.json$/, "")
+    const parsed = readJournal(directory, id)
+    if (!parsed) continue
+    const { journal, path } = parsed
+    if (!isPrepared(journal)) continue
+    const sourceExists = db ? !!project(db, journal.source.id) : false
+    if (sourceExists) {
+      // not committed: clean partials
+      removeFile(journal.backupPath)
+      if (journal.backup?.file && journal.backup.file !== journal.backupPath) removeFile(journal.backup.file)
+      removeFile(path)
+    } else {
+      // committed but journal not marked
+      try {
+        writeJournal(path, { ...journal, version: 2, status: "committed" })
+      } catch {}
+    }
+  }
+}
+
+function listJournalFiles(directory: string) {
+  if (!existsSync(directory)) return [] as string[]
+  try {
+    return readdirSync(directory).filter((n) => JOURNAL_FILE.test(n)).map((n) => n.replace(/\.json$/, ""))
+  } catch {
+    return []
+  }
+}
+
+function sweepOrphans(directory: string, known: Set<string>) {
+  if (!existsSync(directory)) return
+  let names: string[] = []
+  try { names = readdirSync(directory) } catch { return }
+  const now = Date.now()
+  for (const name of names) {
+    const full = join(directory, name)
+    // clean old tmp files
+    if (name.endsWith(".tmp")) {
+      try {
+        const st = statSync(full)
+        if (now - st.mtimeMs > TMP_MAX_AGE_MS) removeFile(full)
+      } catch {}
+      continue
+    }
+    // orphan backup.json without journal
+    if (BACKUP_FILE.test(name)) {
+      const id = name.replace(/\.backup\.json$/, "")
+      if (!known.has(id)) removeFile(full)
+      continue
+    }
+    // orphan journal? keep (it's the source of truth) - but if it's broken we'll ignore
+    // legacy .db backups are NOT auto-deleted
+  }
+}
+
+function retention(directory: string) {
+  if (!existsSync(directory)) return
+  // collect journal entries with their backup files
+  const ids = listJournalFiles(directory)
+  const entries: { id: string; time: number; bytes: number; journalPath: string; backupPath: string | null; status: string | null }[] = []
+  for (const id of ids) {
+    const parsed = readJournal(directory, id)
+    if (!parsed) continue
+    const j = parsed.journal
+    const status = j.version === 2 ? (j.status ?? null) : "committed"
+    // never delete prepared journals during normal retention
+    if (status === "prepared") continue
+    let bytes = 0
+    try { bytes = statSync(parsed.path).size } catch {}
+    let bpath: string | null = null
+    const bp = j.backup?.file || j.backupPath
+    if (bp && existsSync(bp) && !bp.endsWith(".db")) {
+      bpath = bp
+      try { bytes += statSync(bp).size } catch {}
+    }
+    entries.push({ id, time: j.createdAt || 0, bytes, journalPath: parsed.path, backupPath: bpath, status })
+  }
+  entries.sort((a, b) => b.time - a.time)
+
+  const keep = new Set<string>()
+  let total = 0
+  for (const e of entries) {
+    const nextCount = keep.size + 1
+    const nextBytes = total + e.bytes
+    if (nextCount <= RETENTION_MAX_ENTRIES && nextBytes <= RETENTION_MAX_BYTES) {
+      keep.add(e.id)
+      total = nextBytes
+    } else {
+      // remove this and rest
+      // but don't remove journal of undone? no, undone flag is fine to remove by age/size policy? 
+      // spec says "nunca apagar journal de fusão não desfeita antes do limite" - we respect limits above
+    }
+  }
+  // remove entries not kept (oldest beyond limits)
+  for (const e of entries) {
+    if (keep.has(e.id)) continue
+    if (e.backupPath) removeFile(e.backupPath)
+    removeFile(e.journalPath)
+  }
+
+  // also enforce count/bytes by removing oldest kept? no, we built keep by limits.
+  // but if a single entry is huge (> limit) we still kept the newest ones that fit; large old ones removed.
+  // ensure we don't keep more than limit
+  const kept = entries.filter((e) => keep.has(e.id))
+  // recompute to be safe (already ok)
+
+  const known = new Set(listJournalFiles(directory))
+  sweepOrphans(directory, known)
+}
+
+export function reconcileMergeState(dbPath = databasePath(), backupDir = backupDirectory()) {
+  ensureDir(backupDir)
+  let db: Database | undefined
+  try {
+    if (existsSync(dbPath)) {
+      db = new Database(dbPath, { readonly: true })
+      db.exec("PRAGMA busy_timeout = 5000")
+    }
+  } catch { db = undefined }
+  try {
+    reconcilePrepared(backupDir, db)
+  } finally {
+    db?.close()
+  }
+  retention(backupDir)
+}
+
 export function mergePreview(
   sourceID: string,
   targetID: string,
@@ -334,6 +581,7 @@ export function mergePreview(
   let db: Database | undefined
   try {
     db = new Database(dbPath, { readonly: true })
+    db.exec("PRAGMA busy_timeout = 5000")
     const source = project(db, sourceID)
     if (!source) {
       return { ok: false, error: { type: "not_found", message: "Projeto de origem não encontrado.", projectID: sourceID } }
@@ -364,6 +612,17 @@ export function mergePreview(
   }
 }
 
+function moveTableIds(db: Database, table: string, sourceID: string, targetID: string, expected: number) {
+  if (!hasTable(db, table)) {
+    if (expected !== 0) throw new Error(`${table}: tabela ausente mas esperado ${expected}.`)
+    return
+  }
+  const result = db.query(`UPDATE "${table}" SET project_id = ? WHERE project_id = ?`).run(targetID, sourceID)
+  if (result.changes !== expected) {
+    throw new Error(`${table}: esperado ${expected}, atualizado ${result.changes}.`)
+  }
+}
+
 export function mergeProjects(
   sourceID: string,
   targetID: string,
@@ -377,9 +636,13 @@ export function mergeProjects(
     return { ok: false, error: { type: "database_missing", message: "Banco de dados não encontrado.", path: dbPath } }
   }
 
+  ensureDir(backupDir)
+
+  // pre-check
   let checkDb: Database | undefined
   try {
     checkDb = new Database(dbPath, { readonly: true })
+    checkDb.exec("PRAGMA busy_timeout = 5000")
     if (!project(checkDb, sourceID)) {
       return { ok: false, error: { type: "not_found", message: "Projeto de origem não encontrado.", projectID: sourceID } }
     }
@@ -398,50 +661,63 @@ export function mergeProjects(
     checkDb?.close()
   }
 
+  // reconcile any stale prepared journals first (best effort)
+  try { reconcileMergeState(dbPath, backupDir) } catch {}
+
   const epoch = Date.now()
   const short = sourceID.slice(0, 8)
   const id = `merge-${short}-${epoch}`
-  const backupPath = join(backupDir, `${id}.db`)
-  const path = journalPath(backupDir, id)
+  const jPath = journalPath(backupDir, id)
 
+  let journal: MergeJournal | undefined
+  let backupMeta: MergeBackupMeta | undefined
+
+  // 1) logical backup
   try {
-    createBackup(dbPath, backupPath)
+    const db = new Database(dbPath, { readonly: true })
+    db.exec("PRAGMA busy_timeout = 5000")
+    try {
+      const source = projectRow(db, sourceID)
+      if (!source) throw new Error("Projeto de origem não encontrado.")
+      const moved = collectMoved(db, sourceID)
+      const backup = buildLogicalBackup(db, source, targetID, epoch)
+      backupMeta = writeBackup(backupDir, id, backup)
+      journal = {
+        version: 2,
+        status: "prepared",
+        source,
+        targetID,
+        createdAt: epoch,
+        backupPath: backupMeta.file,
+        backup: backupMeta,
+        moved,
+        addedToTarget: backup.addedToTarget,
+      }
+    } finally {
+      db.close()
+    }
   } catch (cause) {
+    // cleanup partial backup
+    try { removeFile(backupPathFor(backupDir, id)) } catch {}
     return {
       ok: false,
       error: { type: "backup_failed", message: cause instanceof Error ? cause.message : String(cause) },
     }
   }
 
-  let journal: MergeJournal
+  // 2) journal prepared
   try {
-    const db = new Database(dbPath, { readonly: true })
-    try {
-      const source = projectRow(db, sourceID)
-      if (!source) throw new Error("Projeto de origem não encontrado.")
-      const moved = collectMoved(db, sourceID)
-      journal = {
-        version: 1,
-        source,
-        targetID,
-        createdAt: epoch,
-        backupPath,
-        moved,
-        addedToTarget: addedToTarget(db, targetID, moved),
-      }
-    } finally {
-      db.close()
-    }
-    writeJournal(path, journal)
+    writeJournal(jPath, journal)
   } catch (cause) {
+    try { removeFile(backupMeta.file) } catch {}
     return {
       ok: false,
       error: { type: "journal_failed", message: cause instanceof Error ? cause.message : String(cause) },
     }
   }
 
+  // 3) transaction
   let db: Database | undefined
-
   try {
     db = new Database(dbPath)
     db.exec("PRAGMA busy_timeout = 5000")
@@ -452,19 +728,14 @@ export function mergeProjects(
       if (!project(db, targetID)) throw new Error("Projeto de destino não encontrado.")
 
       const moved = manifestCounts(journal.moved)
-      const expected = {
-        session: moved.sessions,
-        session_v2: moved.sessionsV2,
-        permission: moved.permissions,
-        automation: moved.automations,
-      }
 
       for (const table of UPDATE_TABLES) {
-        const result = db.query(`UPDATE ${table} SET project_id = ? WHERE project_id = ?`).run(targetID, sourceID)
-        if (result.changes !== expected[table]) {
-          throw new Error(`${table}: esperado ${expected[table]}, atualizado ${result.changes}.`)
-        }
+        const expected = ({ session: moved.sessions, session_v2: moved.sessionsV2, permission: moved.permissions, automation: moved.automations } as any)[table] as number
+        moveTableIds(db, table, sourceID, targetID, expected)
       }
+      // optional tables
+      moveTableIds(db, "artifact", sourceID, targetID, moved.artifacts)
+      moveTableIds(db, "env_secret", sourceID, targetID, moved.envSecrets)
 
       const directories = db
         .query(
@@ -498,30 +769,31 @@ export function mergeProjects(
       }
 
       db.exec("COMMIT")
-      retention(backupDir)
-      return { ok: true, moved, backupPath }
+
+      // 4) journal committed
+      try {
+        writeJournal(jPath, { ...journal, status: "committed" })
+      } catch {
+        // commit already happened; reconcile will mark committed on next pass
+      }
+
+      // 5) retention
+      try { retention(backupDir) } catch {}
+
+      return { ok: true, moved, backupPath: backupMeta.file }
     } catch (cause) {
-      try {
-        db.exec("ROLLBACK")
-      } catch {
-        // The transaction may already be closed.
-      }
-      try {
-        unlinkSync(path)
-      } catch {
-        // The journal may not exist.
-      }
+      try { db.exec("ROLLBACK") } catch {}
+      // failure before commit: clean journal/backup partials
+      try { removeFile(jPath) } catch {}
+      try { removeFile(backupMeta.file) } catch {}
       return {
         ok: false,
         error: { type: "write_failed", message: cause instanceof Error ? cause.message : String(cause) },
       }
     }
   } catch (cause) {
-    try {
-      unlinkSync(path)
-    } catch {
-      // The journal may not exist.
-    }
+    try { removeFile(jPath) } catch {}
+    try { removeFile(backupMeta!.file) } catch {}
     return {
       ok: false,
       error: { type: "write_failed", message: cause instanceof Error ? cause.message : String(cause) },
@@ -534,14 +806,22 @@ export function mergeProjects(
 export function listMerges(dbPath = databasePath(), backupDir = backupDirectory()): MergeEntry[] {
   if (!existsSync(backupDir)) return []
 
+  ensureDir(backupDir)
+
   let db: Database | undefined
   try {
-    if (existsSync(dbPath)) db = new Database(dbPath, { readonly: true })
+    if (existsSync(dbPath)) {
+      db = new Database(dbPath, { readonly: true })
+      db.exec("PRAGMA busy_timeout = 5000")
+    }
   } catch {
     db = undefined
   }
 
   try {
+    // reconcile prepared journals opportunistically
+    try { reconcilePrepared(backupDir, db) } catch {}
+
     const entries: MergeEntry[] = []
     for (const name of readdirSync(backupDir)) {
       if (!JOURNAL_FILE.test(name)) continue
@@ -551,6 +831,9 @@ export function listMerges(dbPath = databasePath(), backupDir = backupDirectory(
       const { journal } = parsed
       const sourceExists = db ? !!project(db, journal.source.id) : false
       const target = db ? projectRow(db, journal.targetID) : null
+      const status = journal.version === 2 ? (journal.status ?? "prepared") : "committed"
+      const backupFile = journal.backup?.file || journal.backupPath
+      const restorable = !!db && journal.undone !== true && !sourceExists && status === "committed"
       entries.push({
         id,
         createdAt: journal.createdAt,
@@ -561,10 +844,11 @@ export function listMerges(dbPath = databasePath(), backupDir = backupDirectory(
         targetName: target ? nameOf(target) : "",
         targetPath: target?.worktree ?? "",
         counts: manifestCounts(journal.moved),
-        backupPath: journal.backupPath,
-        backupExists: existsSync(journal.backupPath),
+        backupPath: backupFile,
+        backupExists: existsSync(backupFile),
         undone: journal.undone === true,
-        restorable: !!db && journal.undone !== true && !sourceExists,
+        restorable,
+        status: status as any,
       })
     }
     return entries.sort((a, b) => b.createdAt - a.createdAt)
@@ -580,11 +864,13 @@ function chunks<T>(items: T[], size: number): T[][] {
 }
 
 function moveBack(db: Database, table: string, ids: string[], sourceID: string, targetID: string): number {
+  if (!ids.length) return 0
+  if (!hasTable(db, table)) return 0
   let moved = 0
   for (const chunk of chunks(ids, 400)) {
     const placeholders = chunk.map(() => "?").join(", ")
     const result = db
-      .query(`UPDATE ${table} SET project_id = ? WHERE project_id = ? AND id IN (${placeholders})`)
+      .query(`UPDATE "${table}" SET project_id = ? WHERE project_id = ? AND id IN (${placeholders})`)
       .run(sourceID, targetID, ...chunk)
     moved += result.changes
   }
@@ -618,6 +904,11 @@ export function undoMerge(
   }
 
   const { path, journal, raw } = read
+  const status = journal.version === 2 ? (journal.status ?? "prepared") : "committed"
+  if (status !== "committed" || journal.undone === true) {
+    return { ok: false, error: { type: "write_failed", message: "Esta fusão não pode ser desfeita." } }
+  }
+
   const sourceID = journal.source.id
   const targetID = journal.targetID
   let db: Database | undefined
@@ -651,10 +942,12 @@ export function undoMerge(
         `INSERT INTO project (${PROJECT_COLUMNS.join(", ")}) VALUES (${PROJECT_COLUMNS.map(() => "?").join(", ")})`,
       ).run(...values)
 
-      const sessions = moveBack(db, "session", journal.moved.session, sourceID, targetID)
-      const sessionsV2 = moveBack(db, "session_v2", journal.moved.sessionV2, sourceID, targetID)
-      const permissions = moveBack(db, "permission", journal.moved.permission, sourceID, targetID)
-      const automations = moveBack(db, "automation", journal.moved.automation, sourceID, targetID)
+      const sessions = moveBack(db, "session", journal.moved.session || [], sourceID, targetID)
+      const sessionsV2 = moveBack(db, "session_v2", journal.moved.sessionV2 || [], sourceID, targetID)
+      const permissions = moveBack(db, "permission", journal.moved.permission || [], sourceID, targetID)
+      const automations = moveBack(db, "automation", journal.moved.automation || [], sourceID, targetID)
+      moveBack(db, "artifact", journal.moved.artifact || [], sourceID, targetID)
+      moveBack(db, "env_secret", journal.moved.envSecret || [], sourceID, targetID)
 
       for (const directory of journal.moved.directories) {
         db.query(
@@ -681,6 +974,7 @@ export function undoMerge(
       if (!restoredRow) throw new Error("Projeto restaurado não encontrado.")
 
       db.exec("COMMIT")
+      const backupFile = journal.backup?.file || journal.backupPath
       return {
         ok: true,
         restored: {
@@ -692,20 +986,12 @@ export function undoMerge(
           directories: journal.moved.directories.length,
           worktrees: journal.moved.worktrees.length,
         },
-        backupPath: journal.backupPath,
+        backupPath: backupFile,
       }
     } catch (cause) {
-      try {
-        db.exec("ROLLBACK")
-      } catch {
-        // The transaction may already be closed.
-      }
+      try { db.exec("ROLLBACK") } catch {}
       if (journalWritten) {
-        try {
-          writeFileSync(path, raw)
-        } catch {
-          // The journal may be left as undone; the merge data still rolled back.
-        }
+        try { writeFileSync(path, raw) } catch {}
       }
       return {
         ok: false,
@@ -717,6 +1003,103 @@ export function undoMerge(
       ok: false,
       error: { type: "write_failed", message: cause instanceof Error ? cause.message : String(cause) },
     }
+  } finally {
+    db?.close()
+  }
+}
+
+export function readLogicalBackup(file: string): LogicalBackup | null {
+  try {
+    const raw = readFileSync(file, "utf8")
+    const data = JSON.parse(raw) as LogicalBackup
+    if (!data || data.version !== 1) return null
+    if (!data.source || !VALID_ID.test(data.source.id)) return null
+    return data
+  } catch {
+    return null
+  }
+}
+
+export function restoreLogicalBackup(file: string, dbPath = databasePath()): { ok: true } | { ok: false; message: string } {
+  const backup = readLogicalBackup(file)
+  if (!backup) return { ok: false, message: "Backup inválido." }
+  if (!existsSync(dbPath)) return { ok: false, message: "Banco não encontrado." }
+  let db: Database | undefined
+  try {
+    db = new Database(dbPath)
+    db.exec("PRAGMA busy_timeout = 5000")
+    db.exec("BEGIN IMMEDIATE")
+    try {
+      const sourceID = backup.source.id
+      if (project(db, sourceID)) throw new Error("Projeto de origem já existe.")
+      const values = PROJECT_COLUMNS.map((column) => (backup.source as unknown as Record<string, unknown>)[column])
+      db.query(`INSERT INTO project (${PROJECT_COLUMNS.join(", ")}) VALUES (${PROJECT_COLUMNS.map(() => "?").join(", ")})`).run(...values)
+
+      const restoreRows = (table: string, rows: Row[]) => {
+        if (!rows.length) return
+        if (!hasTable(db!, table)) return
+        const cols = tableColumns(db!, table)
+        for (const row of rows) {
+          const present = cols.filter((c) => Object.prototype.hasOwnProperty.call(row, c))
+          if (!present.length) continue
+          const id = (row as any).id
+          if (id !== undefined && cols.includes("id")) {
+            // move existing row back if it was moved to target
+            const set = present.filter((c) => c !== "id").map((c) => '"' + c + '"=?').join(", ")
+            if (set) {
+              const params = present.filter((c) => c !== "id").map((c) => (row as any)[c])
+              db!.query(`UPDATE "${table}" SET ${set} WHERE id = ?`).run(...params, id)
+            }
+            // insert if missing
+            const sql = `INSERT OR IGNORE INTO "${table}" (${present.map((c) => '"' + c + '"').join(",")}) VALUES (${present.map(() => "?").join(",")})`
+            db!.query(sql).run(...present.map((c) => (row as any)[c]))
+          } else {
+            const sql = `INSERT OR IGNORE INTO "${table}" (${present.map((c) => '"' + c + '"').join(",")}) VALUES (${present.map(() => "?").join(",")})`
+            db!.query(sql).run(...present.map((c) => (row as any)[c]))
+          }
+        }
+      }
+
+      restoreRows("session", backup.tables.session || [])
+      restoreRows("session_v2", backup.tables.session_v2 || [])
+      restoreRows("permission", backup.tables.permission || [])
+      restoreRows("automation", backup.tables.automation || [])
+      // directory/worktree keyed by (project_id,directory)
+      const restoreDirLike = (table: string, rows: Row[]) => {
+        if (!rows.length || !hasTable(db!, table)) return
+        for (const row of rows) {
+          const dir = (row as any).directory
+          if (!dir) continue
+          // remove from target if it was added there
+          db!.query(`DELETE FROM "${table}" WHERE project_id = ? AND directory = ?`).run(backup.targetID, dir)
+          // insert back to source
+          const cols = tableColumns(db!, table)
+          const present = cols.filter((c) => Object.prototype.hasOwnProperty.call(row, c))
+          const sql = `INSERT OR IGNORE INTO "${table}" (${present.map((c) => '"' + c + '"').join(",")}) VALUES (${present.map(() => "?").join(",")})`
+          db!.query(sql).run(...present.map((c) => (row as any)[c]))
+        }
+      }
+      restoreDirLike("project_directory", backup.tables.project_directory || [])
+      restoreDirLike("worktree", backup.tables.worktree || [])
+      if (backup.tables.artifact) restoreRows("artifact", backup.tables.artifact)
+      // env_secret: backup has no value column by design; cannot restore secret values.
+
+      // remove rows that were added to target (belong to source)
+      for (const dir of backup.addedToTarget.directories || []) {
+        db!.query("DELETE FROM project_directory WHERE project_id = ? AND directory = ?").run(backup.targetID, dir)
+      }
+      for (const dir of backup.addedToTarget.worktrees || []) {
+        db!.query("DELETE FROM worktree WHERE project_id = ? AND directory = ?").run(backup.targetID, dir)
+      }
+
+      db.exec("COMMIT")
+      return { ok: true }
+    } catch (cause) {
+      try { db.exec("ROLLBACK") } catch {}
+      return { ok: false, message: cause instanceof Error ? cause.message : String(cause) }
+    }
+  } catch (cause) {
+    return { ok: false, message: cause instanceof Error ? cause.message : String(cause) }
   } finally {
     db?.close()
   }

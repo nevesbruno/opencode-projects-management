@@ -352,6 +352,58 @@ function createPage(app) {
     return data.formatFullDate(value);
   }
 
+  function jobStatusLabel(status) {
+    if (status === "queued") return "Na fila";
+    if (status === "running") return "Fundindo";
+    if (status === "done") return "Concluída";
+    if (status === "failed") return "Falhou";
+    if (status === "cancelled") return "Cancelada";
+    return String(status || "");
+  }
+
+  function jobStatusColor(status) {
+    if (status === "queued") return "text-weak";
+    if (status === "running") return "status-warning";
+    if (status === "done") return "status-success";
+    if (status === "failed") return "status-danger";
+    if (status === "cancelled") return "text-faint";
+    return "text-weak";
+  }
+
+  function renderJobs(view) {
+    const jobs = app.state.jobs || [];
+    if (!jobs.length && !app.state.jobsError) return null;
+    return ui.col({ w: "full", gap: 8 }, [
+      ui.row({ gap: 6, align: "center" }, [
+        ui.icon("list", { size: 12, color: "text-weak" }),
+        ui.text("Fila de fusões", { size: 12, weight: "semibold", color: "text-weak" }),
+        ui.badge({ text: String(jobs.length), variant: "subtle" }),
+        jobs.some(function (j) { return j.status === "queued" || j.status === "running"; })
+          ? ui.row({ gap: 6, align: "center" }, [ui.loader({}), ui.text("Processando", { size: 10, color: "text-faint" })])
+          : null,
+      ]),
+      app.state.jobsError ? ui.text(app.state.jobsError, { size: 11, color: "status-danger" }) : null,
+      ui.col({ w: "full", gap: 4 }, jobs.map(function (job) {
+        const label = (job.sourceName || job.sourceID || "") + " → " + (job.targetName || job.targetID || "");
+        const when = job.finishedAt || job.startedAt || job.createdAt;
+        return ui.row({ w: "full", gap: 8, align: "center", pad: 6, fill: "surface-1", radius: 6 }, [
+          ui.icon(job.status === "running" ? "loader" : (job.status === "done" ? "check" : (job.status === "failed" ? "circle-x" : (job.status === "cancelled" ? "circle-x" : "clock"))), { size: 12, color: jobStatusColor(job.status) }),
+          ui.col({ grow: 1, gap: 2 }, [
+            ui.text(label, { size: 11, weight: "semibold", truncate: true }),
+            ui.row({ gap: 8, wrap: true, align: "center" }, [
+              ui.text(jobStatusLabel(job.status), { size: 10, color: jobStatusColor(job.status) }),
+              when ? ui.text(data.formatFullDate(when), { size: 10, color: "text-faint" }) : null,
+            ]),
+            job.status === "failed" && job.error ? ui.text(String(job.error), { size: 10, color: "status-danger" }) : null,
+          ]),
+          job.status === "queued"
+            ? ui.button({ text: "Cancelar", size: "small", variant: "ghost-muted", onPress: view.Handler(function () { app.cancelMergeJob(job.id); }) })
+            : null,
+        ]);
+      })),
+    ]);
+  }
+
   function renderMergesBody(view) {
     if (app.state.mergesLoading) {
       return ui.row({ gap: 8, align: "center" }, [ui.loader({}), ui.text("Carregando fusões…", { size: 11, color: "text-weak" })]);
@@ -507,6 +559,7 @@ function createPage(app) {
       bulk,
       tools,
       ui.col({ w: "full", grow: 1, minH: 160 }, [listBody]),
+      renderJobs(view),
       renderMerges(view),
     ]);
   }
@@ -514,10 +567,14 @@ function createPage(app) {
   function render(view, props) {
     try {
         const version = [
-          "v1",
+          "v2",
           app.changed.Version(),
           app.prefs.Version(),
           app.editors.search.Version(),
+          String(app.state.jobs.length),
+          String(app.state.jobsLoading),
+          String(app.state.jobsError || ""),
+          (app.state.jobs || []).map(function(j){return j.id+":"+j.status;}).join(","),
           app.editors.sessionSearch.Version(),
           app.state.loading,
           app.state.loaded,

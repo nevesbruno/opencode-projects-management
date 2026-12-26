@@ -74,6 +74,13 @@ function createApp(ctx) {
     mergesLoaded: false,
     mergesLoading: false,
     mergesError: "",
+    jobs: [],
+    jobsLoaded: false,
+    jobsLoading: false,
+    jobsError: "",
+    jobsPoll: null,
+    jobsGen: 0,
+    jobsLast: {},
     expandedID: "",
     sessionLimit: 20,
     copiedId: "",
@@ -178,6 +185,7 @@ function createApp(ctx) {
         }
       }
       await reload();
+      await loadJobs();
     });
   }
 
@@ -190,6 +198,7 @@ function createApp(ctx) {
     if (state.loading) return;
     task.spawn(async () => {
       await reload();
+      await loadJobs();
     });
   }
 
@@ -529,6 +538,101 @@ function createApp(ctx) {
     }
   }
 
+
+  function jobsActive(list) {
+    return (list || []).some(function (job) { return job.status === "queued" || job.status === "running"; });
+  }
+
+  function stopJobsPoll() {
+    state.jobsGen += 1;
+    if (state.jobsPoll) {
+      try { task.cancel(state.jobsPoll); } catch (e) {}
+      state.jobsPoll = null;
+    }
+  }
+
+  function scheduleJobsPoll() {
+    if (!jobsActive(state.jobs)) {
+      stopJobsPoll();
+      return;
+    }
+    const gen = ++state.jobsGen;
+    if (state.jobsPoll) {
+      try { task.cancel(state.jobsPoll); } catch (e) {}
+      state.jobsPoll = null;
+    }
+    state.jobsPoll = task.delay(1, function () {
+      state.jobsPoll = null;
+      if (gen !== state.jobsGen) return;
+      task.spawn(async function () {
+        await loadJobs({ silent: true, poll: true, gen: gen });
+      });
+    });
+  }
+
+  async function loadJobs(opts) {
+    const options = opts || {};
+    if (state.jobsLoading && !options.poll) return;
+    if (!options.silent) {
+      state.jobsLoading = true;
+      changed.Fire();
+    }
+    try {
+      const res = await rpc("listMergeJobs");
+      if (!res || !res.ok) throw new Error(errorOfResponse(res));
+      const list = Array.isArray(res.json) ? res.json : [];
+      const prev = state.jobsLast || {};
+      const next = {};
+      let shouldReload = false;
+      for (const job of list) {
+        next[job.id] = job.status;
+        const before = prev[job.id];
+        if (before && before !== job.status) {
+          if (job.status === "done") {
+            Toast.Show({ title: "Fusão concluída", description: job.sourceName + " → " + job.targetName, variant: "success" });
+            shouldReload = true;
+          } else if (job.status === "failed") {
+            Toast.Show({ title: "Fusão falhou", description: (job.sourceName + " → " + job.targetName + (job.error ? ": " + job.error : "")), variant: "error" });
+            shouldReload = true;
+          } else if (job.status === "cancelled") {
+            shouldReload = true;
+          }
+        }
+      }
+      // also detect first-seen done/failed when not loaded before? no, only transitions.
+      state.jobs = list;
+      state.jobsLast = next;
+      state.jobsLoaded = true;
+      state.jobsError = "";
+      if (shouldReload) {
+        task.spawn(async function () { await reload(); });
+        if (state.mergesOpen) task.spawn(async function () { await loadMerges(); });
+      }
+      if (jobsActive(list)) {
+        if (!options.poll || options.gen === state.jobsGen) scheduleJobsPoll();
+      } else {
+        stopJobsPoll();
+      }
+    } catch (cause) {
+      state.jobsError = messageOf(cause);
+      if (jobsActive(state.jobs)) scheduleJobsPoll();
+    } finally {
+      if (!options.silent) state.jobsLoading = false;
+      changed.Fire();
+    }
+  }
+
+  async function cancelMergeJob(id) {
+    try {
+      const res = await rpc("cancelMergeJob", { id: id });
+      if (!res || !res.ok) throw new Error(errorOfResponse(res));
+      Toast.Show({ title: "Fusão cancelada", variant: "success" });
+      await loadJobs();
+    } catch (cause) {
+      Toast.Show({ title: "Não foi possível cancelar", description: messageOf(cause), variant: "error" });
+    }
+  }
+
   function closeDialog() {
     Dialog.Close();
   }
@@ -693,32 +797,34 @@ function createApp(ctx) {
     });
   }
 
-  async function runMerge() {
+    async function runMerge() {
     const dialog = state.dialog.merge;
     const source = dialog.source;
     if (!source || !dialog.targetID || !dialog.preview || dialog.merging) return;
     dialog.merging = true;
     changed.Fire();
     try {
-      const result = await rpcJson("merge", { sourceID: source.id, targetID: dialog.targetID });
-      const moved = (result && result.moved) || {};
+      const res = await rpc("enqueueMerge", { sourceID: source.id, targetID: dialog.targetID });
+      if (!res || !res.ok) throw new Error(errorOfResponse(res));
+      const job = res.json || {};
+      const target = dialog.candidates.find(function (c) { return c.id === dialog.targetID; });
+      const targetName = (job && job.targetName) || (target ? target.name : dialog.targetID);
       Toast.Show({
-        title: "Projeto fundido: " + (moved.sessions || 0) + " sessões, " + (moved.permissions || 0) + " permissões, " + (moved.automations || 0) + " automações",
-        description: "Backup: " + (result && result.backupPath ? result.backupPath : ""),
+        title: "Fusão enfileirada",
+        description: source.name + " → " + targetName + ". Acompanhe na fila de fusões.",
         variant: "success",
       });
       Dialog.Close();
-      if (state.expandedID === source.id) state.expandedID = "";
-      await reload();
-      if (state.mergesOpen) await loadMerges();
+      state.dialog.merge = { source: null, candidates: [], targetID: "", preview: null, loading: false, error: "", merging: false, token: dialog.token + 1 };
+      await loadJobs();
     } catch (cause) {
-      Toast.Show({ title: "Não foi possível fundir os projetos", description: messageOf(cause), variant: "error" });
+      dialog.error = messageOf(cause);
+      Toast.Show({ title: "Não foi possível enfileirar a fusão", description: messageOf(cause), variant: "error" });
     } finally {
       dialog.merging = false;
       changed.Fire();
     }
   }
-
   function toggleMerges() {
     state.mergesOpen = !state.mergesOpen;
     changed.Fire();
@@ -811,6 +917,8 @@ function createApp(ctx) {
     toggleMerges,
     loadMerges,
     undoMerge,
+    loadJobs,
+    cancelMergeJob,
   };
 }
 
