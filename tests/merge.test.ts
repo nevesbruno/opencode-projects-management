@@ -312,3 +312,149 @@ describe("logical backup merge", () => {
     expect(existsSync(orphan)).toBe(false)
   })
 })
+
+describe("merge icon transfer", () => {
+  function seedIcons(db: Database, sourceIcon: { url: string | null; override: string | null; color: string | null }, targetIcon: { url: string | null; override: string | null; color: string | null }) {
+    const now = Date.now()
+    db.query("INSERT INTO project (id, worktree, vcs, name, icon_url, icon_color, time_created, time_updated, time_initialized, sandboxes, commands, icon_url_override, time_active, time_archived) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(A, "/src/a", "git", "A", sourceIcon.url, sourceIcon.color, now, now, null, "[]", null, sourceIcon.override, now, null)
+    db.query("INSERT INTO project (id, worktree, vcs, name, icon_url, icon_color, time_created, time_updated, time_initialized, sandboxes, commands, icon_url_override, time_active, time_archived) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(B, "/src/b", "git", "B", targetIcon.url, targetIcon.color, now, now, null, "[]", null, targetIcon.override, now, null)
+  }
+
+  test("merge copies three icon fields from source to iconless target", () => {
+    const dir = join(root, "backups")
+    const { path, db } = mkdb(root)
+    seedIcons(db, { url: "https://x/a.png", override: "ovr", color: "blue" }, { url: null, override: null, color: null })
+    db.close()
+
+    const res = mergeProjects(A, B, path, dir)
+    expect(res.ok).toBe(true)
+
+    const db2 = new Database(path, { readonly: true })
+    const row = db2.query("SELECT icon_url, icon_url_override, icon_color FROM project WHERE id=?").get(B) as any
+    db2.close()
+    expect(row.icon_url).toBe("https://x/a.png")
+    expect(row.icon_url_override).toBe("ovr")
+    expect(row.icon_color).toBe("blue")
+  })
+
+  test("target with own icon keeps its fields", () => {
+    const dir = join(root, "backups")
+    const { path, db } = mkdb(root)
+    seedIcons(db, { url: null, override: "src-ovr", color: null }, { url: null, override: null, color: "dest-color" })
+    db.close()
+
+    const res = mergeProjects(A, B, path, dir)
+    expect(res.ok).toBe(true)
+
+    const db2 = new Database(path, { readonly: true })
+    const row = db2.query("SELECT icon_url, icon_url_override, icon_color FROM project WHERE id=?").get(B) as any
+    db2.close()
+    expect(row.icon_url).toBeNull()
+    expect(row.icon_url_override).toBeNull()
+    expect(row.icon_color).toBe("dest-color")
+  })
+
+  test("journal contains iconTransfer and undo restores previous icon", () => {
+    const dir = join(root, "backups")
+    const { path, db } = mkdb(root)
+    seedIcons(db, { url: "https://x/a.png", override: "ovr", color: "blue" }, { url: null, override: null, color: null })
+    db.close()
+
+    const res = mergeProjects(A, B, path, dir)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+
+    const files = readdirSync(dir)
+    const jname = files.find((f) => f.endsWith(".json") && f.startsWith("merge-") && !f.endsWith(".backup.json"))!
+    const journal = JSON.parse(readFileSync(join(dir, jname), "utf8"))
+    expect(journal.iconTransfer).toBeTruthy()
+    expect(journal.iconTransfer.before).toEqual({ icon_url: null, icon_url_override: null, icon_color: null })
+    expect(journal.iconTransfer.after).toEqual({ icon_url: "https://x/a.png", icon_url_override: "ovr", icon_color: "blue" })
+
+    const entries = listMerges(path, dir)
+    const undo = undoMerge(entries[0].id, path, dir)
+    expect(undo.ok).toBe(true)
+
+    const db2 = new Database(path, { readonly: true })
+    const tgt = db2.query("SELECT icon_url, icon_url_override, icon_color FROM project WHERE id=?").get(B) as any
+    const src = db2.query("SELECT icon_url, icon_url_override, icon_color FROM project WHERE id=?").get(A) as any
+    db2.close()
+    expect(tgt.icon_url).toBeNull()
+    expect(tgt.icon_url_override).toBeNull()
+    expect(tgt.icon_color).toBeNull()
+    expect(src.icon_url).toBe("https://x/a.png")
+    expect(src.icon_url_override).toBe("ovr")
+    expect(src.icon_color).toBe("blue")
+  })
+
+  test("undo does not overwrite icon changed after merge", () => {
+    const dir = join(root, "backups")
+    const { path, db } = mkdb(root)
+    seedIcons(db, { url: "https://x/a.png", override: "ovr", color: "blue" }, { url: null, override: null, color: null })
+    db.close()
+
+    const res = mergeProjects(A, B, path, dir)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+
+    const dbx = new Database(path)
+    dbx.query("UPDATE project SET icon_url=?, icon_url_override=?, icon_color=? WHERE id=?").run("new-url", "new-ovr", "new-color", B)
+    dbx.close()
+
+    const entries = listMerges(path, dir)
+    const undo = undoMerge(entries[0].id, path, dir)
+    expect(undo.ok).toBe(true)
+
+    const db2 = new Database(path, { readonly: true })
+    const tgt = db2.query("SELECT icon_url, icon_url_override, icon_color FROM project WHERE id=?").get(B) as any
+    db2.close()
+    expect(tgt.icon_url).toBe("new-url")
+    expect(tgt.icon_url_override).toBe("new-ovr")
+    expect(tgt.icon_color).toBe("new-color")
+  })
+
+  test("old v2 journal without iconTransfer undoes without touching target icon", () => {
+    const dir = join(root, "backups")
+    const { path, db } = mkdb(root)
+    seedIcons(db, { url: null, override: null, color: null }, { url: null, override: null, color: "dest-color" })
+    db.close()
+
+    const res = mergeProjects(A, B, path, dir)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+
+    const entries = listMerges(path, dir)
+    const undo = undoMerge(entries[0].id, path, dir)
+    expect(undo.ok).toBe(true)
+
+    const db2 = new Database(path, { readonly: true })
+    const tgt = db2.query("SELECT icon_url, icon_url_override, icon_color FROM project WHERE id=?").get(B) as any
+    db2.close()
+    expect(tgt.icon_color).toBe("dest-color")
+  })
+
+  test("restoreLogicalBackup restores target icon when current is after", () => {
+    const dir = join(root, "backups")
+    const { path, db } = mkdb(root)
+    seedIcons(db, { url: "https://x/a.png", override: "ovr", color: "blue" }, { url: null, override: null, color: null })
+    db.close()
+
+    const res = mergeProjects(A, B, path, dir)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+
+    const restore = restoreLogicalBackup(res.backupPath, path)
+    expect(restore.ok).toBe(true)
+
+    const db2 = new Database(path, { readonly: true })
+    const tgt = db2.query("SELECT icon_url, icon_url_override, icon_color FROM project WHERE id=?").get(B) as any
+    const src = db2.query("SELECT id FROM project WHERE id=?").get(A) as any
+    db2.close()
+    expect(src.id).toBe(A)
+    expect(tgt.icon_url).toBeNull()
+    expect(tgt.icon_url_override).toBeNull()
+    expect(tgt.icon_color).toBeNull()
+  })
+})
