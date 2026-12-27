@@ -230,6 +230,28 @@ describe("logical backup merge", () => {
     expect(files.some((f) => f.endsWith(".tmp"))).toBe(false)
   })
 
+  test("retention stops at first entry that does not fit (newer oversized blocks older small)", () => {
+    const dir = join(root, "backups")
+    mkdirSync(dir, { recursive: true })
+    // Newest is oversized (>50MB). Older is small and would fit alone.
+    const bigId = "merge-aaaaaaaa-4001"
+    const bigB = join(dir, bigId + ".backup.json")
+    const bigJ = join(dir, bigId + ".json")
+    writeFileSync(bigB, "x".repeat(51 * 1024 * 1024))
+    writeFileSync(bigJ, JSON.stringify({ version: 2, status: "committed", source: { id: A, worktree: "/src/a", vcs: null, name: "A", icon_url: null, icon_color: null, time_created: 1, time_updated: 1, time_initialized: null, sandboxes: "[]", commands: null, icon_url_override: null, time_active: 1, time_archived: null }, targetID: B, createdAt: 4001, backupPath: bigB, backup: { kind: "logical", version: 1, file: bigB, bytes: 51 * 1024 * 1024, sha256: "00" }, moved: { session: [], sessionV2: [], permission: [], automation: [], directories: [], worktrees: [], artifact: [], envSecret: [] }, addedToTarget: { directories: [], worktrees: [] } }))
+
+    const smallId = "merge-aaaaaaaa-4000"
+    const smallB = join(dir, smallId + ".backup.json")
+    const smallJ = join(dir, smallId + ".json")
+    writeFileSync(smallB, JSON.stringify({ pad: "small" }))
+    writeFileSync(smallJ, JSON.stringify({ version: 2, status: "committed", source: { id: A, worktree: "/src/a", vcs: null, name: "A", icon_url: null, icon_color: null, time_created: 1, time_updated: 1, time_initialized: null, sandboxes: "[]", commands: null, icon_url_override: null, time_active: 1, time_archived: null }, targetID: B, createdAt: 4000, backupPath: smallB, backup: { kind: "logical", version: 1, file: smallB, bytes: 20, sha256: "00" }, moved: { session: [], sessionV2: [], permission: [], automation: [], directories: [], worktrees: [], artifact: [], envSecret: [] }, addedToTarget: { directories: [], worktrees: [] } }))
+
+    reconcileMergeState(join(root, "no.db"), dir)
+    const files = readdirSync(dir)
+    expect(files.some((f) => f.includes("4001"))).toBe(false)
+    expect(files.some((f) => f.includes("4000"))).toBe(false)
+  })
+
   test("retention by bytes removes oldest when over limit", () => {
     const dir = join(root, "backups")
     mkdirSync(dir, { recursive: true })

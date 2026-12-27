@@ -527,9 +527,8 @@ function retention(directory: string) {
       keep.add(e.id)
       total = nextBytes
     } else {
-      // remove this and rest
-      // but don't remove journal of undone? no, undone flag is fine to remove by age/size policy? 
-      // spec says "nunca apagar journal de fusão não desfeita antes do limite" - we respect limits above
+      // this entry and all older ones must be discarded
+      break
     }
   }
   // remove entries not kept (oldest beyond limits)
