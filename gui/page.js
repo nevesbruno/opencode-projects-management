@@ -571,6 +571,7 @@ function createPage(app) {
           app.changed.Version(),
           app.prefs.Version(),
           app.editors.search.Version(),
+          app.editors.newGroup.Version(),
           String(app.state.jobs.length),
           String(app.state.jobsLoading),
           String(app.state.jobsError || ""),
