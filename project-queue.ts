@@ -262,7 +262,10 @@ export class MergeQueue {
         if (!next) break
         next.status = "running"
         next.startedAt = Date.now()
-        next.error = undefined
+        delete next.error
+        delete next.moved
+        delete next.backupPath
+        delete next.finishedAt
         this.persist()
         try {
           const result = mergeProjects(next.sourceID, next.targetID, this.dbPath, this.dir)
@@ -271,6 +274,7 @@ export class MergeQueue {
             next.moved = result.moved
             next.backupPath = result.backupPath
             next.finishedAt = Date.now()
+            delete next.error
           } else {
             next.status = "failed"
             next.error = result.error.message

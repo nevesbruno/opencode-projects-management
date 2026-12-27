@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { join } from "node:path"
 import { mergeProjects, readLogicalBackup, reconcileMergeState, undoMerge } from "../project-merge"
 import { MergeQueue, resetMergeQueueForTests } from "../project-queue"
+import { ProjectAdmin } from "../rpc"
 
 const A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 const B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -87,6 +88,27 @@ describe("artifact/env_secret conditional", () => {
 })
 
 describe("queue", () => {
+  test("done job has no undefined optional keys and validates against listMergeJobs schema", async () => {
+    const dir = join(root, "backups")
+    const { path, db } = mkdb(root)
+    seed(db)
+    db.close()
+
+    const q = new MergeQueue({ backupDir: dir, dbPath: path })
+    const r = q.enqueue({ sourceID: A, targetID: B })
+    expect(r.ok).toBe(true)
+
+    await new Promise((r) => setTimeout(r, 200))
+    const jobs = q.list()
+    const done = jobs.find((j) => j.status === "done")
+    expect(done).toBeTruthy()
+    expect(Object.prototype.hasOwnProperty.call(done, "error")).toBe(false)
+
+    const schema = ProjectAdmin.methods.listMergeJobs.output as any
+    const validated = schema["~standard"].validate(jobs)
+    expect((validated as any).issues).toBeUndefined()
+  })
+
   test("serial order and persistence", async () => {
     const dir = join(root, "backups")
     const { path, db } = mkdb(root)
