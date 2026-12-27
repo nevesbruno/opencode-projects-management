@@ -2,7 +2,7 @@
 
 Todas as mudanças notáveis deste projeto são documentadas neste arquivo.
 
-O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.11.0/) e o projeto usa [Versionamento Semântico](https://semver.org/lang/pt-BR/).
+O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o projeto usa [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [0.2.0] - 2026-12-27
 
