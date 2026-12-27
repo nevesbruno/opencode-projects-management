@@ -88,6 +88,12 @@ export interface MergeBackupMeta {
   sha256: string
 }
 
+export interface ProjectIconFields {
+  icon_url: string | null
+  icon_url_override: string | null
+  icon_color: string | null
+}
+
 export interface MergeJournal {
   version: 1 | 2
   status?: "prepared" | "committed" | "failed"
@@ -101,6 +107,7 @@ export interface MergeJournal {
     directories: string[]
     worktrees: string[]
   }
+  iconTransfer?: { before: ProjectIconFields; after: ProjectIconFields }
   undone?: boolean
 }
 
@@ -124,6 +131,7 @@ interface LogicalBackup {
     directories: string[]
     worktrees: string[]
   }
+  iconTransfer?: { before: ProjectIconFields; after: ProjectIconFields }
 }
 
 export interface MergeEntry {
@@ -251,6 +259,42 @@ function projectRow(db: Database, projectID: string): ProjectRecord | null {
   return db.query<ProjectRecord>(`SELECT ${PROJECT_COLUMNS.join(", ")} FROM project WHERE id = ?`).get(projectID)
 }
 
+function iconFieldsOf(row: ProjectRecord | null | undefined): ProjectIconFields {
+  return {
+    icon_url: row?.icon_url ?? null,
+    icon_url_override: row?.icon_url_override ?? null,
+    icon_color: row?.icon_color ?? null,
+  }
+}
+
+function hasIcon(fields: ProjectIconFields): boolean {
+  return [fields.icon_url, fields.icon_url_override, fields.icon_color].some(
+    (v) => typeof v === "string" && v.trim() !== "",
+  )
+}
+
+function iconFieldsEqual(a: ProjectIconFields, b: ProjectIconFields): boolean {
+  return a.icon_url === b.icon_url && a.icon_url_override === b.icon_url_override && a.icon_color === b.icon_color
+}
+
+function isProjectIconFields(value: unknown): value is ProjectIconFields {
+  if (!value || typeof value !== "object") return false
+  const obj = value as Record<string, unknown>
+  for (const key of ["icon_url", "icon_url_override", "icon_color"]) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) return false
+    const v = obj[key]
+    if (v !== null && typeof v !== "string") return false
+  }
+  return true
+}
+
+function computeIconTransfer(source: ProjectRecord, target: ProjectRecord | null): { before: ProjectIconFields; after: ProjectIconFields } | undefined {
+  const after = iconFieldsOf(source)
+  const before = iconFieldsOf(target)
+  if (!hasIcon(before) && hasIcon(after)) return { before, after }
+  return undefined
+}
+
 function nameOf(row: { name: string | null; worktree: string }): string {
   if (row.name && row.name.trim()) return row.name.trim()
   const clean = row.worktree.replace(/\/+$/, "")
@@ -319,6 +363,11 @@ function parseJournal(raw: string): MergeJournal | null {
     // normalize optional arrays
     if (!Array.isArray((value.moved as any).artifact)) (value.moved as any).artifact = []
     if (!Array.isArray((value.moved as any).envSecret)) (value.moved as any).envSecret = []
+    if (value.iconTransfer !== undefined) {
+      if (!value.iconTransfer || typeof value.iconTransfer !== "object") return null
+      const it = value.iconTransfer as { before?: unknown; after?: unknown }
+      if (!isProjectIconFields(it.before) || !isProjectIconFields(it.after)) return null
+    }
     return value
   } catch {
     return null
@@ -393,6 +442,7 @@ function addedToTarget(db: Database, targetID: string, moved: MergeMovedIDs) {
 function buildLogicalBackup(db: Database, source: ProjectRecord, targetID: string, createdAt: number): LogicalBackup {
   const sourceID = source.id
   const moved = collectMoved(db, sourceID)
+  const target = projectRow(db, targetID)
   const backup: LogicalBackup = {
     version: 1,
     createdAt,
@@ -411,6 +461,8 @@ function buildLogicalBackup(db: Database, source: ProjectRecord, targetID: strin
   }
   if (hasTable(db, "artifact")) backup.tables.artifact = readSourceRows(db, "artifact", sourceID)
   if (hasTable(db, "env_secret")) backup.tables.env_secret = readSourceRows(db, "env_secret", sourceID)
+  const iconTransfer = computeIconTransfer(source, target)
+  if (iconTransfer) backup.iconTransfer = iconTransfer
   return backup
 }
 
@@ -671,6 +723,10 @@ export function mergeProjects(
   let journal: MergeJournal | undefined
   let backupMeta: MergeBackupMeta | undefined
 
+  // snapshot of icon fields before transaction (read-only)
+  let snapshotSourceIcons: ProjectIconFields | undefined
+  let snapshotTargetIcons: ProjectIconFields | undefined
+
   // 1) logical backup
   try {
     const db = new Database(dbPath, { readonly: true })
@@ -678,6 +734,9 @@ export function mergeProjects(
     try {
       const source = projectRow(db, sourceID)
       if (!source) throw new Error("Projeto de origem não encontrado.")
+      const target = projectRow(db, targetID)
+      snapshotSourceIcons = iconFieldsOf(source)
+      snapshotTargetIcons = iconFieldsOf(target)
       const moved = collectMoved(db, sourceID)
       const backup = buildLogicalBackup(db, source, targetID, epoch)
       backupMeta = writeBackup(backupDir, id, backup)
@@ -691,6 +750,7 @@ export function mergeProjects(
         backup: backupMeta,
         moved,
         addedToTarget: backup.addedToTarget,
+        iconTransfer: backup.iconTransfer,
       }
     } finally {
       db.close()
@@ -726,6 +786,16 @@ export function mergeProjects(
       if (!project(db, sourceID)) throw new Error("Projeto de origem não encontrado.")
       if (!project(db, targetID)) throw new Error("Projeto de destino não encontrado.")
 
+      const curSource = projectRow(db, sourceID)
+      const curTarget = projectRow(db, targetID)
+      if (!curSource || !curTarget) throw new Error("Projeto não encontrado.")
+      if (
+        !iconFieldsEqual(iconFieldsOf(curSource), snapshotSourceIcons!) ||
+        !iconFieldsEqual(iconFieldsOf(curTarget), snapshotTargetIcons!)
+      ) {
+        throw new Error("Ícone do projeto mudou durante a fusão; tente novamente.")
+      }
+
       const moved = manifestCounts(journal.moved)
 
       for (const table of UPDATE_TABLES) {
@@ -760,6 +830,20 @@ export function mergeProjects(
       const removedWorktrees = db.query("DELETE FROM worktree WHERE project_id = ?").run(sourceID)
       if (removedWorktrees.changes !== moved.worktrees) {
         throw new Error("worktree: remoção diferente do esperado.")
+      }
+
+      if (journal.iconTransfer) {
+        const updIcon = db
+          .query("UPDATE project SET icon_url=?, icon_url_override=?, icon_color=? WHERE id=?")
+          .run(
+            journal.iconTransfer.after.icon_url,
+            journal.iconTransfer.after.icon_url_override,
+            journal.iconTransfer.after.icon_color,
+            targetID,
+          )
+        if (updIcon.changes !== 1) {
+          throw new Error(`project icon: esperado 1, atualizado ${updIcon.changes}.`)
+        }
       }
 
       const removedProject = db.query("DELETE FROM project WHERE id = ?").run(sourceID)
@@ -966,6 +1050,19 @@ export function undoMerge(
         db.query("DELETE FROM worktree WHERE project_id = ? AND directory = ?").run(targetID, directory)
       }
 
+      if (journal.iconTransfer) {
+        const targetRow = projectRow(db, targetID)
+        const cur = iconFieldsOf(targetRow)
+        if (iconFieldsEqual(cur, journal.iconTransfer.after)) {
+          db.query("UPDATE project SET icon_url=?, icon_url_override=?, icon_color=? WHERE id=?").run(
+            journal.iconTransfer.before.icon_url,
+            journal.iconTransfer.before.icon_url_override,
+            journal.iconTransfer.before.icon_color,
+            targetID,
+          )
+        }
+      }
+
       writeJournal(path, { ...journal, undone: true })
       journalWritten = true
 
@@ -1013,6 +1110,11 @@ export function readLogicalBackup(file: string): LogicalBackup | null {
     const data = JSON.parse(raw) as LogicalBackup
     if (!data || data.version !== 1) return null
     if (!data.source || !VALID_ID.test(data.source.id)) return null
+    if (data.iconTransfer !== undefined) {
+      if (!data.iconTransfer || typeof data.iconTransfer !== "object") return null
+      const it = data.iconTransfer as { before?: unknown; after?: unknown }
+      if (!isProjectIconFields(it.before) || !isProjectIconFields(it.after)) return null
+    }
     return data
   } catch {
     return null
@@ -1089,6 +1191,19 @@ export function restoreLogicalBackup(file: string, dbPath = databasePath()): { o
       }
       for (const dir of backup.addedToTarget.worktrees || []) {
         db!.query("DELETE FROM worktree WHERE project_id = ? AND directory = ?").run(backup.targetID, dir)
+      }
+
+      if (backup.iconTransfer) {
+        const targetRow = projectRow(db!, backup.targetID)
+        const cur = iconFieldsOf(targetRow)
+        if (iconFieldsEqual(cur, backup.iconTransfer.after)) {
+          db!.query("UPDATE project SET icon_url=?, icon_url_override=?, icon_color=? WHERE id=?").run(
+            backup.iconTransfer.before.icon_url,
+            backup.iconTransfer.before.icon_url_override,
+            backup.iconTransfer.before.icon_color,
+            backup.targetID,
+          )
+        }
       }
 
       db.exec("COMMIT")
