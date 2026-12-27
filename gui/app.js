@@ -199,6 +199,8 @@ function createApp(ctx) {
     task.spawn(async () => {
       await reload();
       await loadJobs();
+      if (state.mergesOpen) await loadMerges();
+      else state.mergesLoaded = false;
     });
   }
 
@@ -607,6 +609,7 @@ function createApp(ctx) {
       if (shouldReload) {
         task.spawn(async function () { await reload(); });
         if (state.mergesOpen) task.spawn(async function () { await loadMerges(); });
+        else state.mergesLoaded = false;
       }
       if (jobsActive(list)) {
         if (!options.poll || options.gen === state.jobsGen) scheduleJobsPoll();
@@ -816,7 +819,9 @@ function createApp(ctx) {
       });
       Dialog.Close();
       state.dialog.merge = { source: null, candidates: [], targetID: "", preview: null, loading: false, error: "", merging: false, token: dialog.token + 1 };
+      state.mergesLoaded = false;
       await loadJobs();
+      if (state.mergesOpen) await loadMerges();
     } catch (cause) {
       dialog.error = messageOf(cause);
       Toast.Show({ title: "Não foi possível enfileirar a fusão", description: messageOf(cause), variant: "error" });
@@ -828,7 +833,7 @@ function createApp(ctx) {
   function toggleMerges() {
     state.mergesOpen = !state.mergesOpen;
     changed.Fire();
-    if (state.mergesOpen && !state.mergesLoaded) {
+    if (state.mergesOpen) {
       task.spawn(async () => {
         await loadMerges();
       });
